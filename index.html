@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Terreno</title>
+<style>
+html,body{margin:0;height:100%;background:#050805;overflow:hidden;overscroll-behavior:none;touch-action:none;-webkit-user-select:none;user-select:none;font-family:ui-monospace,Menlo,Consolas,monospace;color:#b6ff3c}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+#hint{position:fixed;left:0;right:0;top:calc(env(safe-area-inset-top) + 16px);text-align:center;font-size:11px;letter-spacing:.08em;text-transform:lowercase;opacity:.85;pointer-events:none;transition:opacity .8s}
+#dock{position:fixed;left:0;right:0;bottom:calc(env(safe-area-inset-bottom) + 14px);display:flex;justify-content:center;align-items:center;gap:12px}
+button{appearance:none;font:inherit;color:#b6ff3c;background:rgba(5,8,5,.6);border:1px solid rgba(182,255,60,.55);border-radius:99px;padding:11px 16px;font-size:11px;letter-spacing:.06em;touch-action:none}
+button:active,button.on{background:#b6ff3c;color:#050805}
+#rec{width:78px;height:78px;border-radius:50%;padding:0;font-size:10px;line-height:1.25}
+#tray{position:fixed;left:0;right:0;bottom:calc(env(safe-area-inset-bottom) + 108px);display:none;justify-content:center;gap:8px;flex-wrap:wrap;padding:0 12px}
+#tray.open{display:flex}
+#tray button{padding:9px 13px}
+#msg{position:fixed;left:0;right:0;bottom:calc(env(safe-area-inset-bottom) + 160px);text-align:center;font-size:11px;letter-spacing:.05em;opacity:0;transition:opacity .4s;pointer-events:none;padding:0 20px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">toca para empezar</div>
+<div id="msg"></div>
+<div id="tray"></div>
+<div id="dock">
+  <button id="add">+ pista</button>
+  <button id="rec">mantén<br>para<br>grabar</button>
+  <button id="clr">reiniciar</button>
+</div>
+<script>
+(function () {
+'use strict';
+var cv = document.getElementById('c'), g = cv.getContext('2d'), W = 0, H = 0, DPR = 1;
+function rs() { DPR = Math.min(2, window.devicePixelRatio || 1); W = cv.width = Math.floor(innerWidth * DPR); H = cv.height = Math.floor(innerHeight * DPR); }
+addEventListener('resize', rs); rs();
+
+/* ---------- musical frame: one loop of 32 steps (2 bars), everything lives on this grid ---------- */
+var BPM = 108, STEP = 60 / BPM / 4, LOOP = 32, LAT = .06;      /* LAT: rough input latency, subtracted from where your voice lands */
+var SC = [0, 3, 5, 7, 10];                                     /* A minor pentatonic: any note you place sounds right */
+var midi = function (base, p) { return base + 12 * Math.floor(p / 5) + SC[p % 5]; };
+var mtof = function (m) { return 440 * Math.pow(2, (m - 69) / 12); };
+var KINDS = { kick: { n: 'kick', drum: 1 }, clap: { n: 'clap', drum: 1 }, hat: { n: 'hat', drum: 1 }, bass: { n: 'bajo', base: 33 }, keys: { n: 'teclas', base: 45 }, lead: { n: 'melodía', base: 57 } };
+
+/* ---------- audio ---------- */
+var AC = null, master, rvIn, duckB, dlIn, nb, started = false, loopT0 = 0, nextT = 0, nextStep = 0, timer = 0;
+function ac() {
+  if (AC) return AC;
+  AC = new (window.AudioContext || window.webkitAudioContext)();
+  var comp = AC.createDynamicsCompressor(); comp.threshold.value = -14; comp.ratio.value = 4;
+  master = AC.createGain(); master.gain.value = .85; master.connect(comp); comp.connect(AC.destination);
+  var conv = AC.createConvolver(), len = AC.sampleRate * 1.8 | 0, ir = AC.createBuffer(2, len, AC.sampleRate);
+  for (var c = 0; c < 2; c++) { var d = ir.getChannelData(c), lp = 0; for (var i = 0; i < len; i++) { lp += (Math.random() * 2 - 1 - lp) * .5; d[i] = lp * Math.pow(1 - i / len, 2.5); } }
+  duckB = AC.createGain(); duckB.connect(master); dlIn = AC.createGain(); var dl = AC.createDelay(1), fb = AC.createGain(), dlp = AC.createBiquadFilter(), dlo = AC.createGain(); dl.delayTime.value = STEP * 3; fb.gain.value = .42; dlp.type = 'lowpass'; dlp.frequency.value = 2400; dlo.gain.value = .5; dlIn.connect(dl); dl.connect(dlp); dlp.connect(fb); fb.connect(dl); dlp.connect(dlo); dlo.connect(master);
+  conv.buffer = ir; rvIn = AC.createGain(); var rvO = AC.createGain(); rvO.gain.value = .35; rvIn.connect(conv); conv.connect(rvO); rvO.connect(master);
+  nb = AC.createBuffer(1, AC.sampleRate, AC.sampleRate); var nd = nb.getChannelData(0); for (var j = 0; j < nd.length; j++) nd[j] = Math.random() * 2 - 1;
+  return AC;
+}
+var G = function (v) { var n = AC.createGain(); n.gain.value = v; return n; };
+function send(n, dry, rv, dly, bus) { var a = G(dry); n.connect(a); a.connect(bus || master); if (rv) { var b = G(rv); n.connect(b); b.connect(rvIn); } if (dly) { var c = G(dly); n.connect(c); c.connect(dlIn); } }
+function duck(t) { duckB.gain.cancelScheduledValues(t); duckB.gain.setValueAtTime(1, t); duckB.gain.linearRampToValueAtTime(.4, t + .012); duckB.gain.linearRampToValueAtTime(1, t + .26); }
+function noiseSrc(t, dur) { var s = AC.createBufferSource(); s.buffer = nb; s.loop = true; s.start(t, Math.random()); s.stop(t + dur); return s; }
+function vKick(t, v) {
+  var o = AC.createOscillator(), e = G(0); o.frequency.setValueAtTime(130, t); o.frequency.exponentialRampToValueAtTime(42, t + .13);
+  e.gain.setValueAtTime(0, t); e.gain.linearRampToValueAtTime(v * .9, t + .003); e.gain.setTargetAtTime(0, t + .003, .1); o.connect(e); send(e, 1, 0); o.start(t); o.stop(t + .6);
+  duck(t); var k = AC.createOscillator(), ke = G(0); k.type = 'triangle'; k.frequency.setValueAtTime(240, t); k.frequency.exponentialRampToValueAtTime(110, t + .05); ke.gain.setValueAtTime(v * .3, t); ke.gain.setTargetAtTime(0, t, .025); k.connect(ke); send(ke, 1, 0); k.start(t); k.stop(t + .2);
+}
+function vHat(t, v, open) {
+  var n = noiseSrc(t, open ? .4 : .08), hp = AC.createBiquadFilter(), e = G(0); hp.type = 'highpass'; hp.frequency.value = 7000;
+  e.gain.setValueAtTime(v * .3, t); e.gain.setTargetAtTime(0, t, open ? .07 : .014); n.connect(hp); hp.connect(e); send(e, 1, open ? .1 : .03);
+}
+function vBass(t, m, v, dur) {
+  var f = mtof(m), a = AC.createOscillator(), q = AC.createOscillator(), sb = AC.createOscillator(), lp = AC.createBiquadFilter(), e = G(0), qg = G(.35), sg = G(.7);
+  a.type = 'sawtooth'; q.type = 'square'; q.detune.value = 7; a.detune.value = -7; a.frequency.value = q.frequency.value = f; sb.frequency.value = f;
+  lp.type = 'lowpass'; lp.Q.value = 7; lp.frequency.setValueAtTime(2200, t); lp.frequency.exponentialRampToValueAtTime(180, t + .16);
+  a.connect(lp); q.connect(qg); qg.connect(lp); sb.connect(sg); sg.connect(e); lp.connect(e);
+  e.gain.setValueAtTime(0, t); e.gain.linearRampToValueAtTime(v * .3, t + .006); e.gain.setTargetAtTime(v * .22, t + .006, .12); e.gain.setTargetAtTime(0, t + dur, .03);
+  send(e, 1, 0, 0, duckB); [a, q, sb].forEach(function (x) { x.start(t); x.stop(t + dur + .3); });
+}
+function vKeys(t, notes, v, dur) {
+  var lp = AC.createBiquadFilter(), e = G(0), d = dur * 1.6; lp.type = 'lowpass'; lp.Q.value = .6; lp.frequency.setValueAtTime(500, t); lp.frequency.exponentialRampToValueAtTime(2000, t + d * .55); lp.frequency.exponentialRampToValueAtTime(700, t + d);
+  e.gain.setValueAtTime(0, t); e.gain.linearRampToValueAtTime(v * .075, t + .45); e.gain.setValueAtTime(v * .075, t + d - .6); e.gain.linearRampToValueAtTime(0, t + d); lp.connect(e);
+  notes.forEach(function (m) { [-14, 0, 12].forEach(function (dt) { var x = AC.createOscillator(); x.type = 'sawtooth'; x.frequency.value = mtof(m); x.detune.value = dt + (Math.random() - .5) * 6; x.connect(lp); x.start(t); x.stop(t + d + .2); }); });
+  send(e, 1, .55, .25, duckB);
+}
+function vLead(t, m, v) {
+  var f = mtof(m), a = AC.createOscillator(), b = AC.createOscillator(), lp = AC.createBiquadFilter(), e = G(0);
+  a.type = 'sawtooth'; b.type = 'square'; a.frequency.value = f; b.frequency.value = f; b.detune.value = 9; var bg = G(.4); b.connect(bg); lp.type = 'lowpass'; lp.Q.value = 5; lp.frequency.setValueAtTime(600 + v * 4200, t); lp.frequency.exponentialRampToValueAtTime(350, t + .22);
+  e.gain.setValueAtTime(0, t); e.gain.linearRampToValueAtTime(v * .16, t + .004); e.gain.setTargetAtTime(0, t + .004, .13); a.connect(lp); bg.connect(lp); lp.connect(e); send(e, 1, .3, .55, duckB);
+  a.start(t); b.start(t); a.stop(t + 1); b.stop(t + 1);
+}
+function vClap(t, v) {
+  [0, .012, .026].forEach(function (d, i) { var n = noiseSrc(t + d, .3), bp = AC.createBiquadFilter(), e = G(0); bp.type = 'bandpass'; bp.frequency.value = 1500; bp.Q.value = .8; e.gain.setValueAtTime(v * (i === 2 ? .5 : .3), t + d); e.gain.setTargetAtTime(0, t + d, i === 2 ? .07 : .008); n.connect(bp); bp.connect(e); send(e, 1, .35, .2); });
+}
+function playNote(tr, n, t) {
+  var k = tr.kind;
+  if (k === 'kick') vKick(t, n.v); else if (k === 'clap') vClap(t, n.v); else if (k === 'hat') vHat(t, n.v, n.p >= 5);
+  else if (k === 'bass') vBass(t, midi(33, n.p), n.v, STEP * 3);
+  else if (k === 'keys') vKeys(t, [midi(33, n.p), midi(45, n.p + 2), midi(45, n.p + 4)], n.v, STEP * 14);
+  else vLead(t, midi(57, n.p), n.v);
+  tr.pulseT = t;
+}
+function playClip(tr, t, off, tail) {
+  var dur = tail ? (tr.start + tr.len - LOOP) * STEP : Math.min(tr.len, LOOP - tr.start) * STEP; dur = Math.min(dur, tr.buf.duration - off); if (dur <= .02) return;
+  var s = AC.createBufferSource(), e = G(0); s.buffer = tr.buf; e.gain.setValueAtTime(0, t); e.gain.linearRampToValueAtTime(tr.gain || 1, t + .008); e.gain.setValueAtTime(tr.gain || 1, t + dur - .02); e.gain.linearRampToValueAtTime(0, t + dur);
+  s.connect(e); send(e, 1, .4, .35); s.start(t, off, dur);
+  var s2 = AC.createBufferSource(), e2 = G(0), lp = AC.createBiquadFilter(); s2.buffer = tr.buf; s2.playbackRate.value = .5; lp.type = 'lowpass'; lp.frequency.value = 1100;     /* a ghost one octave down, dark and wide */
+  e2.gain.setValueAtTime(0, t); e2.gain.linearRampToValueAtTime(.3 * (tr.gain || 1), t + .02); e2.gain.setValueAtTime(.3 * (tr.gain || 1), t + dur - .03); e2.gain.linearRampToValueAtTime(0, t + dur);
+  s2.connect(lp); lp.connect(e2); send(e2, .7, .8, .2); s2.start(t, off); s2.stop(t + dur); tr.pulseT = t;
+}
+function sched() {
+  while (nextT < AC.currentTime + .12) {
+    var s = nextStep % LOOP;
+    for (var i = 0; i < tracks.length; i++) {
+      var tr = tracks[i];
+      if (tr.kind === 'voice') { if (s === tr.start) playClip(tr, nextT, 0, false); if (s === 0 && tr.start + tr.len > LOOP && nextStep > 0) playClip(tr, nextT, (LOOP - tr.start) * STEP, true); }
+      else for (var j = 0; j < tr.notes.length; j++) if (tr.notes[j].st === s) playNote(tr, tr.notes[j], nextT);
+    }
+    nextStep++; nextT += STEP;
+  }
+}
+
+/* ---------- tracks: each one is a line in the terrain ---------- */
+var tracks = [], sel = null, voiceN = 0;
+function mkTrack(kind, notes) { var t = { kind: kind, name: KINDS[kind] ? KINDS[kind].n : 'voz', notes: notes || [], ar: 0, pulseT: -9 }; tracks.push(t); return t; }
+function unfold() {          /* the first touch: the lone line opens into the base and the loop starts */
+  mkTrack('keys', [{ st: 0, p: 0, v: .8 }, { st: 16, p: 3, v: .8 }]);
+  mkTrack('bass', [0, 3, 6, 10, 12, 16, 19, 22, 26, 28].map(function (st, i) { return { st: st, p: [0, 0, 5, 0, 2, 3, 3, 8, 3, 5][i], v: .85 }; }));
+  mkTrack('hat', [2, 4, 6, 10, 12, 14, 18, 20, 22, 26, 28, 30].map(function (st) { return { st: st, p: st % 8 === 4 ? 6 : 0, v: st % 8 === 4 ? .55 : .3 }; }));
+  mkTrack('clap', [{ st: 8, p: 0, v: .8 }, { st: 24, p: 0, v: .8 }, { st: 31, p: 0, v: .35 }]);
+  mkTrack('kick', [0, 8, 16, 24].map(function (st) { return { st: st, p: 0, v: .95 }; }));
+  sel = mkTrack('lead', []);
+}
+function start() {
+  ac(); if (AC.state !== 'running') AC.resume();
+  if (started) return; started = true; unfold();
+  loopT0 = AC.currentTime + .08; nextT = loopT0; nextStep = 0; timer = setInterval(sched, 25);
+  hint('toca la línea para sumar notas · arrastra para mover · doble toque borra');
+}
+
+/* ---------- microphone ---------- */
+var mic = null, an = null, sp = null, rec = false, recChunks = [], recT = 0, tdata = new Float32Array(1024), micLvl = 0;
+function msg(s) { var m = document.getElementById('msg'); m.textContent = s; m.style.opacity = 1; clearTimeout(msg.t); msg.t = setTimeout(function () { m.style.opacity = 0; }, 3800); }
+function hint(s) { var h = document.getElementById('hint'); h.textContent = s; h.style.opacity = .85; clearTimeout(hint.t); hint.t = setTimeout(function () { h.style.opacity = 0; }, 7000); }
+function micInit() {
+  if (mic) return Promise.resolve(true);
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { msg('el micrófono no está disponible en esta página'); return Promise.resolve(false); }
+  return navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: false } }).then(function (st) {
+    mic = st; var src = AC.createMediaStreamSource(st); an = AC.createAnalyser(); an.fftSize = 1024; src.connect(an);
+    sp = AC.createScriptProcessor(2048, 1, 1); sp.onaudioprocess = function (e) { if (rec) recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0))); };
+    var z = G(0); src.connect(sp); sp.connect(z); z.connect(AC.destination); return true;
+  }, function (e) { msg('no pude abrir el micrófono (' + (e && e.name || 'error') + '). mejor con audífonos y con permiso'); return false; });
+}
+function recStart() {
+  start();
+  micInit().then(function (ok) { if (!ok) return; if (!recBtn.__down) { msg('micrófono listo: mantén el botón para grabar'); return; } rec = true; recChunks = []; recT = AC.currentTime; recBtn.classList.add('on'); recBtn.innerHTML = 'grabando'; hint('canta o habla · suelta para soltarlo al loop'); });
+}
+function recStop() {
+  recBtn.classList.remove('on'); recBtn.innerHTML = 'mantén<br>para<br>grabar';
+  if (!rec) return; rec = false;
+  var n = 0, i; for (i = 0; i < recChunks.length; i++) n += recChunks[i].length;
+  var sr = AC.sampleRate; if (n < sr * .3) { msg('muy corto, mantén un poco más'); return; }
+  var x = new Float32Array(n), o = 0; for (i = 0; i < recChunks.length; i++) { x.set(recChunks[i], o); o += recChunks[i].length; }
+  var pk = 0; for (i = 0; i < n; i++) { var q = Math.abs(x[i]); if (q > pk) pk = q; }
+  if (pk < .01) { msg('no escuché nada'); return; }
+  var thr = Math.max(.015, pk * .12), a = 0, b = n - 1; while (a < n && Math.abs(x[a]) < thr) a++; while (b > a && Math.abs(x[b]) < thr * .6) b--;
+  a = Math.max(0, a - (sr * .01 | 0)); b = Math.min(n, b + (sr * .08 | 0));
+  var dur = (b - a) / sr; if (dur < .15) { msg('muy corto'); return; }
+  var onsetAbs = recT + a / sr - LAT, ph = ((onsetAbs - loopT0) / STEP) % LOOP; if (ph < 0) ph += LOOP;
+  var st = Math.round(ph) % LOOP, len = Math.min(LOOP, Math.ceil(dur / STEP));          /* your first sound snaps to the nearest step: it enters in tempo */
+  var buf = AC.createBuffer(1, b - a, sr), d = buf.getChannelData(0), gn = Math.min(3, .7 / pk); for (i = 0; i < b - a; i++) d[i] = x[a + i] * gn;
+  var env = new Float32Array(96); for (i = 0; i < 96; i++) { var s0 = (i / 96 * (b - a)) | 0, s1 = ((i + 1) / 96 * (b - a)) | 0, m2 = 0; for (var k = s0; k < s1; k += 8) m2 = Math.max(m2, Math.abs(d[k])); env[i] = m2; }
+  var tr = mkTrack('voice', []); tr.name = 'voz ' + (++voiceN); tr.buf = buf; tr.start = st; tr.len = len; tr.env = env; tr.gain = 1; sel = tr;
+  hint('tu voz quedó en el paso ' + (st + 1) + ' · arrástrala para moverla · doble toque la borra');
+}
+
+/* ---------- terrain: one surface of rows in perspective. Each track is a ridge; its notes are the peaks and they roll back into the hills ---------- */
+function hash(i, j) { var h = Math.sin(i * 127.1 + j * 311.7) * 43758.5453; return h - Math.floor(h); }
+function vnoise(x, y) { var xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi, u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf); return (hash(xi, yi) * (1 - u) + hash(xi + 1, yi) * u) * (1 - v) + (hash(xi, yi + 1) * (1 - u) + hash(xi + 1, yi + 1) * u) * v; }
+var NP = 140, HOR = .2, FRONT = .8, RMAX = 100, nrv = 0;
+var Xs = function (u, ws) { return W / 2 + (u - .5) * W * ws; };
+function geo(r) { var z = 1 + r * .045; return { y: H * (HOR + (FRONT - HOR) / z), ws: 1.4 / Math.pow(z, .35), amp: H * .22 / Math.pow(z, .65) }; }
+function noteH(tr, n) { return KINDS[tr.kind] && KINDS[tr.kind].drum ? .42 * n.v + .1 : .2 + .6 * n.p / 9; }
+function sigAt(tr, u) {
+  var h = 0, pul = 0;
+  if (AC && tr.pulseT <= AC.currentTime) pul = Math.exp(-(AC.currentTime - tr.pulseT) * 6);
+  if (tr.kind === 'voice') {
+    var uu = u * LOOP - tr.start; if (uu < 0) uu += LOOP;
+    if (uu < tr.len) h = tr.env[Math.min(95, (uu / tr.len * 96) | 0)] * 1.4;
+  } else for (var i = 0; i < tr.notes.length; i++) { var n = tr.notes[i], du = u - (n.st + .5) / LOOP; if (du > -.05 && du < .05) h += Math.exp(-du * du / (2 * .016 * .016)) * noteH(tr, n); }
+  return h * (1 + .5 * pul);
+}
+var LIME = ['rgba(70,135,18,', 'rgba(150,255,32,', 'rgba(214,255,96,'];
+var xa = new Float32Array(NP + 1), ya = new Float32Array(NP + 1), xb = new Float32Array(NP + 1), yb = new Float32Array(NP + 1);
+function frame(now) {
+  requestAnimationFrame(frame); var t = now / 1000, i, k, r, p;
+  var lvl = 0; if (an) { an.getFloatTimeDomainData(tdata); var s2 = 0; for (i = 0; i < 1024; i++) s2 += tdata[i] * tdata[i]; lvl = Math.sqrt(s2 / 1024); }
+  micLvl += (lvl - micLvl) * .3;
+  g.fillStyle = '#050805'; g.fillRect(0, 0, W, H);
+  var n0 = 0, notesTot = 0;
+  for (i = tracks.length - 1; i >= 0; i--, n0++) { var tt = tracks[i]; tt.ar += (5 + 9 * n0 - tt.ar) * .08; notesTot += tt.notes.length + (tt.kind === 'voice' ? 8 : 0); }
+  var lastA = tracks.length ? 5 + 9 * (tracks.length - 1) : 0, target = started ? Math.min(RMAX, Math.max(lastA + 20, 30 + notesTot * .4)) : 0;
+  nrv += (target - nrv) * .035;
+  var S = tracks.map(function (tr) { var a = new Float32Array(NP + 1); for (var q = 0; q <= NP; q++) a[q] = sigAt(tr, q / NP); return a; });
+  var R = Math.floor(nrv), tA = .32 + Math.min(.55, notesTot * .01) + Math.min(1.6, micLvl * 5), phase = AC && started ? (((AC.currentTime - loopT0) / STEP) % LOOP + LOOP) % LOOP : 0;
+  var havePrev = false;
+  for (r = R; r >= 0; r--) {
+    var gm = geo(r), gm2 = geo(r + 1), e = gm.y - gm2.y, fade = r === R && R > 0 ? Math.max(.12, nrv - R) : 1, df = 1 - r / RMAX * .5;
+    for (p = 0; p <= NP; p++) {
+      var u = p / NP, rg = 1 + Math.min(r, 60) * .05, h = ((vnoise(u * 2.2 + t * .03 + Math.sin(r * .07) * .6, r * .06 + t * .04) - .5) * 2 + (1 - Math.abs(vnoise(u * 4.5 + t * .02, r * .1 + 3) * 2 - 1)) * .9 - .45) * tA * rg + (vnoise(u * 9 + t * .05, r * .17) - .5) * tA * .35;
+      if (r === 0) { if (an) h += tdata[(u * 1000) | 0] * 3.2; else h += (vnoise(u * 5 + t * .5, 9) - .5) * .45; }
+      for (k = 0; k < tracks.length; k++) { var dr = (r - tracks[k].ar) / 4.5, w = Math.exp(-dr * dr); if (w > .02) h += w * S[k][p]; }
+      xa[p] = Xs(u, gm.ws); ya[p] = gm.y - h * gm.amp;
+    }
+    var anchor = null, ai;
+    for (ai = 0; ai < tracks.length; ai++) if (Math.abs(tracks[ai].ar - r) < .55) anchor = tracks[ai];
+    if (anchor && tracks.length) { anchor.g = { y: gm.y, ws: gm.ws, amp: gm.amp }; }
+    /* hidden-line: this row hides what is behind it */
+    g.beginPath(); g.moveTo(xa[0], ya[0]); for (p = 1; p <= NP; p++) g.lineTo(xa[p], ya[p]); g.lineTo(xa[NP], H + 20); g.lineTo(xa[0], H + 20); g.closePath(); g.fillStyle = '#050805'; g.fill();
+    if (havePrev) { g.beginPath(); for (p = 0; p <= NP; p += 5) { g.moveTo(xa[p], ya[p]); g.lineTo(xb[p], yb[p]); } g.strokeStyle = 'rgba(120,210,30,' + (.16 * fade * df).toFixed(3) + ')'; g.lineWidth = 1 * DPR; g.setLineDash([]); g.stroke(); }
+    var live = r === 0, isSel = anchor && anchor === sel;
+    var pa = [new Path2D(), new Path2D(), new Path2D()];
+    for (p = 0; p < NP; p++) { var gr = havePrev ? (ya[p] - yb[p]) / Math.max(1, e) : 1, bk = gr > 1.3 ? 2 : gr < .55 ? 0 : 1; if (live || anchor) bk = Math.max(1, bk); pa[bk].moveTo(xa[p], ya[p]); pa[bk].lineTo(xa[p + 1], ya[p + 1]); }
+    g.lineWidth = (live ? 2.2 : anchor ? (isSel ? 2.4 : 1.7) : 1.15) * DPR; g.setLineDash(live || anchor ? [] : [3.5 * DPR, 1.6 * DPR]);
+    for (k = 0; k < 3; k++) g.strokeStyle = LIME[k] + (Math.min(1, fade * df * (anchor && !isSel ? .8 : 1) * (live ? 1 : 1))).toFixed(3) + ')', g.stroke(pa[k]);
+    g.setLineDash([]);
+    if (anchor && started) {
+      var pk = Math.min(NP, Math.round(phase / LOOP * NP)); g.fillStyle = '#f2ffd0'; g.beginPath(); g.arc(xa[pk], ya[pk], 2.8 * DPR, 0, 7); g.fill();
+      g.font = (10 * DPR) + 'px ui-monospace,Menlo,monospace'; g.fillStyle = 'rgba(182,255,60,' + (isSel ? .95 : .55) + ')'; g.fillText(anchor.name, 12 * DPR, gm.y - 8 * DPR);
+    }
+    var tx = xa, ty = ya; xa = xb; ya = yb; xb = tx; yb = ty; havePrev = true;
+  }
+}
+
+/* ---------- touch: add, drag, double tap ---------- */
+var drag = null, lastTap = { t: 0, tr: null, n: null }, HIT = 30;
+function P(e) { return { x: e.clientX * DPR, y: e.clientY * DPR }; }
+function uOf(x, tr) { return (x - W / 2) / (W * tr.g.ws) + .5; }
+function stOf(x, tr) { return Math.max(0, Math.min(LOOP - 1, Math.round(uOf(x, tr) * LOOP - .5))); }
+function pOf(y) { return Math.max(0, Math.min(9, Math.round((1 - y / H) * 9))); }
+function hitNote(p) {
+  var best = null, bd = HIT * DPR;
+  tracks.forEach(function (tr) {
+    if (!tr.g) return;
+    if (tr.kind === 'voice') { var u = uOf(p.x, tr), uu = u * LOOP - tr.start; if (uu < 0) uu += LOOP; var dy = Math.abs(p.y - tr.g.y); if (uu >= 0 && uu <= tr.len && dy < tr.g.amp * 1.3 + 10 * DPR && dy < bd * 2) { best = { tr: tr, n: null }; bd = 0; } return; }
+    tr.notes.forEach(function (n) { var x = Xs((n.st + .5) / LOOP, tr.g.ws), y = tr.g.y - noteH(tr, n) * tr.g.amp, d = Math.hypot(p.x - x, p.y - y); if (d < bd) { bd = d; best = { tr: tr, n: n }; } });
+  });
+  return best;
+}
+cv.addEventListener('pointerdown', function (e) {
+  e.preventDefault(); try { cv.setPointerCapture(e.pointerId); } catch (_) { }
+  if (!started) { start(); return; }
+  if (AC.state !== 'running') AC.resume();
+  var p = P(e), now = performance.now();
+  if (p.x < 90 * DPR) { for (var i = 0; i < tracks.length; i++) { var tr = tracks[i]; if (tr.g && Math.abs(p.y - 8 * DPR - tr.g.y) < 16 * DPR) { sel = tr; return; } } }
+  var h = hitNote(p);
+  if (h) {
+    sel = h.tr;
+    if (now - lastTap.t < 330 && lastTap.tr === h.tr && lastTap.n === h.n) { if (h.n) h.tr.notes.splice(h.tr.notes.indexOf(h.n), 1); else tracks.splice(tracks.indexOf(h.tr), 1); if (sel === h.tr) sel = tracks[tracks.length - 1] || null; lastTap = { t: 0, tr: null, n: null }; return; }
+    lastTap = { t: now, tr: h.tr, n: h.n }; drag = { tr: h.tr, n: h.n, x0: p.x, st0: h.tr.kind === 'voice' ? h.tr.start : h.n.st }; return;
+  }
+  if (!sel || sel.kind === 'voice' || !sel.g) { msg('elige una pista de notas con + pista, o toca su nombre'); return; }
+  var u = uOf(p.x, sel); if (u < 0 || u > 1) return;
+  var st = stOf(p.x, sel), pp = pOf(p.y), ex = sel.notes.filter(function (n) { return n.st === st; })[0];
+  if (ex) { ex.p = pp; playNote(sel, ex, AC.currentTime + .01); drag = { tr: sel, n: ex, x0: p.x, st0: st }; return; }
+  var nn = { st: st, p: pp, v: KINDS[sel.kind].drum ? .5 + .5 * (1 - p.y / H) : .8 }; sel.notes.push(nn); playNote(sel, nn, AC.currentTime + .01);
+  drag = { tr: sel, n: nn, x0: p.x, st0: st };
+});
+cv.addEventListener('pointermove', function (e) {
+  if (!drag) return; var p = P(e), tr = drag.tr;
+  if (tr.kind === 'voice') { var ds = Math.round((p.x - drag.x0) / (W * tr.g.ws) * LOOP); tr.start = ((drag.st0 + ds) % LOOP + LOOP) % LOOP; return; }
+  var st = stOf(p.x, tr); if (st !== drag.n.st && !tr.notes.some(function (n) { return n !== drag.n && n.st === st; })) drag.n.st = st;
+  if (!KINDS[tr.kind].drum) drag.n.p = pOf(p.y);
+});
+function endDrag() { if (drag && drag.n && !KINDS[drag.tr.kind].drum && AC) playNote(drag.tr, drag.n, AC.currentTime + .01); drag = null; }
+cv.addEventListener('pointerup', endDrag); cv.addEventListener('pointercancel', function () { drag = null; });
+cv.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+document.addEventListener('touchmove', function (e) { e.preventDefault(); }, { passive: false });
+
+/* ---------- dock ---------- */
+var recBtn = document.getElementById('rec'), tray = document.getElementById('tray');
+['lead', 'keys', 'bass', 'hat', 'clap', 'kick'].forEach(function (k) {
+  var b = document.createElement('button'); b.textContent = KINDS[k].n; b.onclick = function () { start(); sel = mkTrack(k, []); tray.classList.remove('open'); hint('toca la línea de ' + KINDS[k].n + ' para sumar notas'); }; tray.appendChild(b);
+});
+document.getElementById('add').onclick = function () { start(); tray.classList.toggle('open'); };
+document.getElementById('clr').onclick = function () { tracks.length = 0; sel = null; voiceN = 0; if (started) unfold(); };
+recBtn.addEventListener('pointerdown', function (e) { e.preventDefault(); recBtn.__down = true; try { recBtn.setPointerCapture(e.pointerId); } catch (_) { } recStart(); });
+function recUp() { if (!recBtn.__down) return; recBtn.__down = false; recStop(); }
+recBtn.addEventListener('pointerup', recUp); recBtn.addEventListener('pointercancel', recUp);
+requestAnimationFrame(frame);
+window.__t = { get tracks() { return tracks; }, get started() { return started; }, start: start };
+})();
+</script>
+</body>
+</html>
